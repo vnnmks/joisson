@@ -32,6 +32,7 @@ export interface MindMapProps {
   data: JsonValue;
   expanded: Set<string>;
   selected: KeyPath | null;
+  selectedKeys: Set<string>;
   layout: MindLayoutId;
   onLayoutChange: (layout: MindLayoutId) => void;
   onToggle: (path: KeyPath) => void;
@@ -50,6 +51,7 @@ export function MindMap({
   data,
   expanded,
   selected,
+  selectedKeys,
   layout,
   onLayoutChange,
   onToggle,
@@ -281,7 +283,8 @@ export function MindMap({
 
         {model.order.map((n) => {
           const p = model.pos.get(n.key) ?? { x: 0, y: 0 };
-          const isSelected = selected !== null && pathKey(selected) === n.key;
+          const isSelected = selectedKeys.has(n.key);
+          const isPrimary = selected !== null && pathKey(selected) === n.key;
           const inChain = chain.has(n.key);
           const isRoot = n.depth === 0;
           const isContainer = n.type === "object" || n.type === "array";
@@ -308,15 +311,18 @@ export function MindMap({
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                onSelect(n.path);
+                // Selection is resolved by the app: right-clicking a node inside
+                // the current group keeps that group intact.
                 onMenu({ path: n.path, x: e.clientX, y: e.clientY });
               }}
               className={`absolute flex cursor-pointer items-center gap-2 rounded-[10px] border px-2.5 transition-[background-color,border-color,box-shadow] duration-150 ${
-                isSelected
+                isPrimary
                   ? "border-[#4a86ff] bg-[#1c2d52] shadow-[0_0_0_3px_rgba(74,134,255,0.15),0_10px_24px_-14px_rgba(0,0,0,0.9)]"
-                  : inChain
-                    ? "border-[#2f4570] bg-[#141e37] hover:bg-[#182441]"
-                    : "border-[#222c48] bg-[#101829] hover:border-[#33456f] hover:bg-[#151f37]"
+                  : isSelected
+                    ? "border-[#3b68b8] bg-[#17223c] shadow-[0_0_0_2px_rgba(74,134,255,0.10)]"
+                    : inChain
+                      ? "border-[#2f4570] bg-[#141e37] hover:bg-[#182441]"
+                      : "border-[#222c48] bg-[#101829] hover:border-[#33456f] hover:bg-[#151f37]"
               } ${isRoot ? "bg-gradient-to-r from-[#18244a] to-[#111a30]" : ""}`}
               style={{ left: p.x, top: p.y, width: n.w, height: n.h }}
             >

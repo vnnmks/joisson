@@ -4,14 +4,18 @@ declare const process: { exit(code?: number): void };
 import {
   duplicateAt,
   deleteAt,
+  deleteMany,
+  duplicateMany,
   getAt,
   insertNode,
   moveArrayItem,
   moveNode,
   parseJsonText,
+  pruneNestedPaths,
   renameKey,
   setAt,
   uniqueKey,
+  visiblePaths,
 } from "./lib/jsonOps";
 import { preview, typeName, pathKey, type JsonValue } from "./lib/jsonModel";
 import { buildMindTree, layoutMindTree, MIND_LAYOUTS, type MindModel } from "./lib/mindLayout";
@@ -216,6 +220,67 @@ check("insertNode makes key unique", getAt(pasteKey.root, ["a_1"]) === 5);
 check("insertNode does not mutate input", !("a_1" in (mv as object)));
 const pasteArr = insertNode(mv, ["list", 1], "after", 99, "item");
 check("insertNode array sibling", (getAt(pasteArr.root, ["list"]) as JsonValue[]).join(",") === "10,20,99,30");
+
+// Multi-selection helpers (tree ctrl/shift selection + bulk context menu)
+const pathList = (ps: ReturnType<typeof visiblePaths>) => ps.map(pathKey).join("|");
+
+const visDoc: JsonValue = { a: [1, 2], b: { c: 3 }, d: 4 };
+const visExpanded = new Set([pathKey([]), pathKey(["a"]), pathKey(["b"])]);
+check(
+  "visiblePaths follows expanded nodes",
+  pathList(visiblePaths(visDoc, visExpanded)) ===
+    [
+      pathKey([]),
+      pathKey(["a"]),
+      pathKey(["a", 0]),
+      pathKey(["a", 1]),
+      pathKey(["b"]),
+      pathKey(["b", "c"]),
+      pathKey(["d"]),
+    ].join("|"),
+);
+check("visiblePaths collapsed root only", pathList(visiblePaths(visDoc, new Set())) === pathKey([]));
+
+check(
+  "pruneNestedPaths drops descendants and duplicates",
+  pathList(pruneNestedPaths([["a"], ["a", "b"], ["c"], ["a"]])) ===
+    [pathKey(["a"]), pathKey(["c"])].join("|"),
+);
+
+const bulkDoc: JsonValue = { list: [0, 1, 2, 3], obj: { a: 1, b: 2 }, nested: { x: 1 } };
+const delBulk = deleteMany(bulkDoc, [
+  ["list", 1],
+  ["list", 3],
+  ["obj", "b"],
+]);
+check(
+  "deleteMany removes array siblings using original indices",
+  (getAt(delBulk, ["list"]) as JsonValue[]).join(",") === "0,2",
+);
+check("deleteMany removes object keys", !("b" in (getAt(delBulk, ["obj"]) as object)));
+check("deleteMany keeps untouched nodes", getAt(delBulk, ["nested", "x"]) === 1);
+const delNested = deleteMany(bulkDoc, [["nested"], ["nested", "x"], ["obj", "a"]]);
+check(
+  "deleteMany ignores descendants of a deleted node",
+  !("nested" in (delNested as object)) && !("a" in (getAt(delNested, ["obj"]) as object)),
+);
+
+const dupBulk = duplicateMany(bulkDoc, [
+  ["list", 1],
+  ["list", 3],
+]);
+check(
+  "duplicateMany duplicates several array items in order",
+  (getAt(dupBulk.root, ["list"]) as JsonValue[]).join(",") === "0,1,1,2,3,3",
+);
+check(
+  "duplicateMany returns shifted paths for the copies",
+  pathList(dupBulk.newPaths) === [pathKey(["list", 2]), pathKey(["list", 5])].join("|"),
+);
+check(
+  "duplicateMany duplicates object keys",
+  "obj_copy" in (duplicateMany(bulkDoc, [["obj"]]).root as object),
+);
 
 if (failures > 0) {
   console.error(`${failures} FAILURES`);

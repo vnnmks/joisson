@@ -89,6 +89,12 @@ npx vite build --ssr src/ssrSmoke.tsx --outDir dist-ssr; node dist-ssr/ssrSmoke.
 
 - Custom dark UI (no ttkbootstrap equivalent needed) — Tailwind v4
 - Floating context menu instead of Tk popup menu
+- Multi-selection in the Tree view, Explorer-style: ctrl+click toggles items,
+  shift+click selects a range (ctrl+shift adds a range), ctrl+A selects every
+  visible row, and the arrow keys / Home / End move the selection (hold shift
+  to extend it). Right-clicking inside the selection opens bulk actions —
+  Copy, Duplicate, Delete, Expand and Collapse for all selected nodes — and the
+  toolbar Delete / Duplicate buttons follow the selection too
 - Split view with live output instead of the Tk right panel layout
 - No frameless-window hacks; the Tauri window uses the OS decorations and
   `data-tauri-drag-region` is on the header for future decorationless mode

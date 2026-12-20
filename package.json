@@ -1,7 +1,7 @@
 {
   "name": "joisson",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Joisson - a modern JSON editor (Tauri + React)",
   "type": "module",
   "scripts": {
@@ -32,4 +32,3 @@
     "vite": "^8.3.4"
   }
 }
-

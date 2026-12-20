@@ -1,7 +1,7 @@
-import { memo, useRef, useState, type RefObject } from "react";
+import { memo, useMemo, useRef, useState, type RefObject } from "react";
 import { ChevronRight, ChevronDown, Braces, Brackets, type LucideIcon } from "lucide-react";
 import { pathKey, preview, typeName, type JsonType, type JsonValue, type KeyPath } from "../lib/jsonModel";
-import { canDropNode, type DropPosition } from "../lib/jsonOps";
+import { canDropNode, getAt, isPathPrefix, visiblePaths, type DropPosition } from "../lib/jsonOps";
 
 export const TYPE_COLORS: Record<JsonType, string> = {
   object: "#7aa2f7",
@@ -25,18 +25,22 @@ export interface TreeMenuRequest {
   y: number;
 }
 
+export type SelectMode = "single" | "toggle" | "range" | "range-add";
+
 interface SharedProps {
   expanded: Set<string>;
   selected: KeyPath | null;
+  selectedKeys: Set<string>;
   onToggle: (path: KeyPath) => void;
-  onSelect: (path: KeyPath) => void;
+  onSelect: (path: KeyPath, mode?: SelectMode) => void;
+  onSelectAll: () => void;
   onEdit: (path: KeyPath) => void;
   onRename: (path: KeyPath) => void;
   onMenu: (req: TreeMenuRequest) => void;
   onMove: (from: KeyPath, target: KeyPath, position: DropPosition) => void;
 }
 
-interface RowProps extends SharedProps {
+interface RowProps extends Omit<SharedProps, "onSelectAll"> {
   path: KeyPath;
   name: string;
   value: JsonValue;
@@ -49,7 +53,8 @@ const Row = memo(function Row(props: RowProps) {
   const type = typeName(value);
   const key = pathKey(path);
   const isOpen = expanded.has(key);
-  const isSelected = selected !== null && pathKey(selected) === key;
+  const isSelected = props.selectedKeys.has(key);
+  const isPrimary = selected !== null && pathKey(selected) === key;
   const isContainer = type === "object" || type === "array";
   const Icon = TYPE_ICONS[type];
   const clickTimer = useRef<number | null>(null);
@@ -99,21 +104,35 @@ const Row = memo(function Row(props: RowProps) {
     dropPos === "inside"
       ? "bg-[#2f6fed]/30 ring-1 ring-inset ring-[#6a8dff]"
       : isSelected
-        ? "bg-[#1f4a86]/70"
+        ? isPrimary
+          ? "bg-[#1f4a86] ring-1 ring-inset ring-[#6a8dff]"
+          : "bg-[#1f4a86]/60"
         : "hover:bg-[#1a2240]";
 
   return (
     <>
       <div
         role="treeitem"
+        data-row-key={key}
         aria-selected={isSelected}
         aria-expanded={isContainer ? isOpen : undefined}
         draggable={path.length > 0}
-        onClick={() => props.onSelect(path)}
+        onClick={(e) => {
+          const mod = e.ctrlKey || e.metaKey;
+          const mode: SelectMode = mod
+            ? e.shiftKey
+              ? "range-add"
+              : "toggle"
+            : e.shiftKey
+              ? "range"
+              : "single";
+          props.onSelect(path, mode);
+        }}
         onDoubleClick={handleDoubleClick}
         onContextMenu={(e) => {
           e.preventDefault();
-          props.onSelect(path);
+          // The app decides whether this click joins the current selection or
+          // replaces it, so a right-click on a selected row keeps the group.
           props.onMenu({ path, x: e.clientX, y: e.clientY });
         }}
         onDragStart={(e) => {
@@ -210,6 +229,7 @@ const Row = memo(function Row(props: RowProps) {
             depth={depth + 1}
             expanded={expanded}
             selected={selected}
+            selectedKeys={props.selectedKeys}
             onToggle={props.onToggle}
             onSelect={props.onSelect}
             onEdit={props.onEdit}
@@ -226,8 +246,97 @@ const Row = memo(function Row(props: RowProps) {
 export function JsonTree(props: SharedProps & { data: JsonValue }) {
   // The node being dragged; a ref so drag progress never re-renders the tree.
   const dragRef = useRef<KeyPath | null>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
+  // Rows in display order — the basis for shift ranges and arrow-key movement.
+  const visible = useMemo(
+    () => visiblePaths(props.data, props.expanded),
+    [props.data, props.expanded],
+  );
+
+  const reveal = (path: KeyPath) => {
+    const key = pathKey(path);
+    requestAnimationFrame(() => {
+      const el = treeRef.current;
+      if (!el) return;
+      for (const row of el.querySelectorAll<HTMLElement>("[data-row-key]")) {
+        if (row.dataset.rowKey === key) {
+          row.scrollIntoView({ block: "nearest" });
+          break;
+        }
+      }
+    });
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      props.onSelectAll();
+      return;
+    }
+    if (e.altKey) return;
+
+    const current = props.selected;
+    const index = current ? visible.findIndex((p) => pathKey(p) === pathKey(current)) : -1;
+    const extend = e.shiftKey;
+    const moveTo = (path: KeyPath) => {
+      e.preventDefault();
+      props.onSelect(path, extend ? "range" : "single");
+      reveal(path);
+    };
+
+    if (e.key === "ArrowDown") {
+      if (visible.length === 0) return;
+      moveTo(visible[index < 0 ? 0 : Math.min(index + 1, visible.length - 1)]);
+    } else if (e.key === "ArrowUp") {
+      if (visible.length === 0) return;
+      moveTo(visible[index < 0 ? visible.length - 1 : Math.max(index - 1, 0)]);
+    } else if (e.key === "Home") {
+      if (visible.length > 0) moveTo(visible[0]);
+    } else if (e.key === "End") {
+      if (visible.length > 0) moveTo(visible[visible.length - 1]);
+    } else if (e.key === "ArrowRight") {
+      if (!current) return;
+      if (props.expanded.has(pathKey(current))) {
+        const next = visible[index + 1];
+        if (next && next.length > current.length && isPathPrefix(current, next)) moveTo(next);
+        return;
+      }
+      let node: JsonValue | undefined;
+      try {
+        node = getAt(props.data, current);
+      } catch {
+        node = undefined;
+      }
+      if (node !== null && typeof node === "object") {
+        e.preventDefault();
+        props.onToggle(current);
+      }
+    } else if (e.key === "ArrowLeft") {
+      if (!current) return;
+      if (props.expanded.has(pathKey(current))) {
+        e.preventDefault();
+        props.onToggle(current);
+      } else if (current.length > 0) {
+        moveTo(current.slice(0, -1));
+      }
+    }
+  };
+
   return (
-    <div role="tree" aria-label="JSON document" className="py-1">
+    <div
+      ref={treeRef}
+      role="tree"
+      aria-label="JSON document"
+      aria-multiselectable="true"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+      onClick={(e) => {
+        if ((e.target as HTMLElement).closest("button")) return;
+        treeRef.current?.focus({ preventScroll: true });
+      }}
+      className="py-1 outline-none"
+    >
       <Row
         path={[]}
         name="root (JSON)"
@@ -235,6 +344,7 @@ export function JsonTree(props: SharedProps & { data: JsonValue }) {
         depth={0}
         expanded={props.expanded}
         selected={props.selected}
+        selectedKeys={props.selectedKeys}
         onToggle={props.onToggle}
         onSelect={props.onSelect}
         onEdit={props.onEdit}

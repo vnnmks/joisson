@@ -12,7 +12,7 @@ import {
   CopyPlus,
   Tag,
 } from "lucide-react";
-import { JsonTree, type TreeMenuRequest } from "./components/JsonTree";
+import { JsonTree, type SelectMode, type TreeMenuRequest } from "./components/JsonTree";
 import { MindMap } from "./components/MindMap";
 import { type MindLayoutId } from "./lib/mindLayout";
 import { ObjectEditor, ObjectForm, inferObjectSchema } from "./components/ObjectEditor";
@@ -23,15 +23,17 @@ import { ToastProvider, useToasts } from "./components/Toasts";
 import { openJsonFile, saveJsonFile } from "./lib/files";
 import {
   collectContainerPaths,
-  deleteAt,
-  duplicateAt,
+  deleteMany,
+  duplicateMany,
   getAt,
   insertNode,
   isPathPrefix,
   leafToText,
   moveNode,
+  pruneNestedPaths,
   renameKey,
   setAt,
+  visiblePaths,
   type DropPosition,
 } from "./lib/jsonOps";
 import { deepClone, pathKey, typeName, type JsonValue, type KeyPath } from "./lib/jsonModel";
@@ -60,10 +62,45 @@ function nodeLabel(path: KeyPath): string {
 }
 
 /** A copied node waiting to be pasted. `key` names it when pasted into an object. */
-interface NodeClipboard {
+interface NodeClipboardEntry {
   label: string;
   key: string;
   value: JsonValue;
+}
+
+/** Parse a path stored in the selection set (pathKey output). */
+function keyToPath(key: string): KeyPath | null {
+  try {
+    const parsed = JSON.parse(key) as unknown;
+    return Array.isArray(parsed) ? (parsed as KeyPath) : null;
+  } catch {
+    return null;
+  }
+}
+
+function lastSelectionPath(keys: Set<string>): KeyPath | null {
+  let last: KeyPath | null = null;
+  for (const key of keys) last = keyToPath(key) ?? last;
+  return last;
+}
+
+/** Status-line text for a click/keyboard selection change. */
+function selectionStatus(data: JsonValue, primary: KeyPath | null, count: number): string {
+  if (count > 1) return `Selected ${count} items`;
+  if (primary === null) return "No selection";
+  try {
+    const v = getAt(data, primary);
+    const t = typeName(v);
+    const extra =
+      t === "object"
+        ? ` (${Object.keys(v as object).length} fields)`
+        : t === "array"
+          ? ` (${(v as unknown[]).length} items)`
+          : `: ${leafToText(v)}`;
+    return `Selected: ${primary.length === 0 ? "root" : displayName(primary)} (${t})${extra}`;
+  } catch {
+    return "Ready";
+  }
 }
 
 /** Human-readable location of a node, e.g. root.items[0].name */
@@ -115,9 +152,17 @@ function Shell() {
   const [fileName, setFileName] = useState("untitled.json");
   const [dirty, setDirty] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([pathKey([])]));
-  const [selected, setSelected] = useState<KeyPath | null>([]);
+  // Multi-selection: `keys` is every selected path, `primary` drives the
+  // right panel and the status line (last clicked / arrow-key focused node).
+  const [selection, setSelection] = useState<{ keys: Set<string>; primary: KeyPath | null }>(
+    () => ({ keys: new Set([pathKey([])]), primary: [] }),
+  );
+  const selected = selection.primary;
+  const selectedKeys = selection.keys;
+  const anchorRef = useRef<KeyPath | null>([]);
+  const selectionRef = useRef(selection);
   const [menu, setMenu] = useState<TreeMenuRequest | null>(null);
-  const [clipboard, setClipboard] = useState<NodeClipboard | null>(null);
+  const [clipboard, setClipboard] = useState<NodeClipboardEntry[] | null>(null);
   const [editDlg, setEditDlg] = useState<EditDialogState>(null);
   const [addDlg, setAddDlg] = useState<AddDialogState>(null);
   const [renameDraft, setRenameDraft] = useState<{ path: KeyPath; value: string } | null>(null);
@@ -161,25 +206,97 @@ function Shell() {
     }
   }, [outputValue]);
 
-  const selectPath = useCallback(
-    (path: KeyPath) => {
-      setSelected(path);
+  const visible = useMemo(() => visiblePaths(data, expanded), [data, expanded]);
+  const visibleIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    visible.forEach((path, i) => map.set(pathKey(path), i));
+    return map;
+  }, [visible]);
+
+  useEffect(() => {
+    selectionRef.current = selection;
+  }, [selection]);
+
+  // Bulk actions act on the shallowest selected nodes: removing or copying a
+  // container already covers its selected descendants.
+  const selectedPaths = useMemo(() => {
+    const paths: KeyPath[] = [];
+    for (const key of selection.keys) {
+      const path = keyToPath(key);
+      if (!path) continue;
       try {
-        const v = getAt(data, path);
-        const t = typeName(v);
-        const extra =
-          t === "object"
-            ? ` (${Object.keys(v as object).length} fields)`
-            : t === "array"
-              ? ` (${(v as unknown[]).length} items)`
-              : `: ${leafToText(v)}`;
-        setStatus(`Selected: ${path.length === 0 ? "root" : displayName(path)} (${t})${extra}`);
+        getAt(data, path);
+        paths.push(path);
       } catch {
-        setStatus("Ready");
+        /* the node was removed by an edit — drop it silently */
       }
+    }
+    return pruneNestedPaths(paths);
+  }, [selection, data]);
+
+  const selectOnly = useCallback((path: KeyPath | null) => {
+    anchorRef.current = path;
+    setSelection({
+      keys: path ? new Set([pathKey(path)]) : new Set(),
+      primary: path,
+    });
+  }, []);
+
+  const selectPath = useCallback(
+    (path: KeyPath, mode: SelectMode = "single") => {
+      const key = pathKey(path);
+      const current = selectionRef.current;
+      let keys: Set<string>;
+      let primary: KeyPath | null;
+
+      if (mode === "toggle") {
+        keys = new Set(current.keys);
+        if (keys.has(key)) {
+          keys.delete(key);
+          primary =
+            current.primary && pathKey(current.primary) !== key
+              ? current.primary
+              : lastSelectionPath(keys);
+        } else {
+          keys.add(key);
+          primary = path;
+        }
+        anchorRef.current = path;
+      } else if (mode === "range" || mode === "range-add") {
+        const anchor = anchorRef.current;
+        const from = anchor ? visibleIndex.get(pathKey(anchor)) : undefined;
+        const to = visibleIndex.get(key);
+        keys = mode === "range-add" ? new Set(current.keys) : new Set<string>();
+        if (from === undefined || to === undefined) {
+          keys.add(key);
+        } else {
+          const lo = Math.min(from, to);
+          const hi = Math.max(from, to);
+          for (let i = lo; i <= hi; i++) keys.add(pathKey(visible[i]));
+        }
+        primary = path;
+        if (anchor === null) anchorRef.current = path;
+      } else {
+        keys = new Set([key]);
+        primary = path;
+        anchorRef.current = path;
+      }
+
+      setSelection({ keys, primary });
+      setStatus(selectionStatus(data, primary, keys.size));
     },
-    [data],
+    [data, visible, visibleIndex],
   );
+
+  const selectAll = useCallback(() => {
+    // Like Explorer's Ctrl+A: every visible row except the document root.
+    const paths = visible.filter((path) => path.length > 0);
+    if (paths.length === 0) return;
+    const keys = new Set(paths.map(pathKey));
+    anchorRef.current = paths[0];
+    setSelection({ keys, primary: paths[paths.length - 1] });
+    setStatus(`Selected ${keys.size} items`);
+  }, [visible]);
 
   const toggle = useCallback((path: KeyPath) => {
     setExpanded((prev) => {
@@ -194,8 +311,26 @@ function Shell() {
   const applyData = useCallback(
     (next: JsonValue, select: KeyPath | null | undefined, msg?: string) => {
       setData(next);
-      if (select !== undefined) setSelected(select);
+      if (select !== undefined) selectOnly(select);
       setDirty(true);
+      if (msg) {
+        setStatus(msg);
+        toast(msg, "success");
+      }
+    },
+    [toast, selectOnly],
+  );
+
+  /** Like applyData, but leaves every given path selected (bulk operations). */
+  const applyDataMany = useCallback(
+    (next: JsonValue, paths: KeyPath[], msg?: string) => {
+      setData(next);
+      setDirty(true);
+      anchorRef.current = paths[0] ?? null;
+      setSelection({
+        keys: new Set(paths.map(pathKey)),
+        primary: paths.length > 0 ? paths[paths.length - 1] : null,
+      });
       if (msg) {
         setStatus(msg);
         toast(msg, "success");
@@ -213,10 +348,10 @@ function Shell() {
     setFilePath(null);
     setFileName("untitled.json");
     setDirty(false);
-    setSelected([]);
+    selectOnly([]);
     setExpanded(new Set([pathKey([])]));
     setStatus("New document");
-  }, [confirm]);
+  }, [confirm, selectOnly]);
 
   const doOpen = useCallback(async () => {
     try {
@@ -227,13 +362,13 @@ function Shell() {
       setFilePath(f.path);
       setFileName(f.name);
       setDirty(false);
-      setSelected([]);
+      selectOnly([]);
       setExpanded(new Set([pathKey([])]));
       setStatus(`Opened: ${f.name}`);
     } catch (e) {
       toast(`Open failed: ${e instanceof Error ? e.message : e}`, "error");
     }
-  }, [toast]);
+  }, [toast, selectOnly]);
 
   const doSave = useCallback(
     async (saveAs = false) => {
@@ -379,37 +514,69 @@ function Shell() {
     [data, renameDraft, applyData, toast],
   );
 
-  const doDuplicate = useCallback(
-    (path: KeyPath) => {
+  const doDuplicatePaths = useCallback(
+    (paths: KeyPath[]) => {
+      const valid = pruneNestedPaths(paths).filter((p) => p.length > 0);
+      if (valid.length === 0) {
+        toast("Cannot duplicate the root node.", "error");
+        return;
+      }
       try {
-        const { root, newPath } = duplicateAt(data, path);
-        applyData(root, newPath, `Duplicated '${displayName(path)}'`);
+        const { root, newPaths } = duplicateMany(data, valid);
+        setExpanded((prev) => {
+          const next = new Set(prev);
+          for (const p of newPaths) next.add(pathKey(p.slice(0, -1)));
+          return next;
+        });
+        const msg =
+          newPaths.length === 1
+            ? `Duplicated '${displayName(valid[0])}'`
+            : `Duplicated ${newPaths.length} items`;
+        applyDataMany(root, newPaths, msg);
       } catch (e) {
         toast(`${e instanceof Error ? e.message : e}`, "error");
       }
     },
-    [data, applyData, toast],
+    [data, applyDataMany, toast],
   );
 
-  const doCopy = useCallback(
-    (path: KeyPath) => {
-      try {
-        const value = deepClone(getAt(data, path));
-        const last = path[path.length - 1];
-        const label = nodeLabel(path);
-        setClipboard({ label, key: typeof last === "string" ? last : "item", value });
-        setStatus(`Copied '${label}'`);
-        toast(`Copied '${label}'`, "success");
-      } catch (e) {
-        toast(`Copy failed: ${e instanceof Error ? e.message : e}`, "error");
+  const doDuplicate = useCallback(
+    (path: KeyPath) => doDuplicatePaths([path]),
+    [doDuplicatePaths],
+  );
+
+  const doCopyPaths = useCallback(
+    (paths: KeyPath[]) => {
+      const entries: NodeClipboardEntry[] = [];
+      for (const path of pruneNestedPaths(paths)) {
+        try {
+          const value = deepClone(getAt(data, path));
+          const last = path[path.length - 1];
+          entries.push({
+            label: nodeLabel(path),
+            key: typeof last === "string" ? last : "item",
+            value,
+          });
+        } catch {
+          /* stale path — skip it */
+        }
       }
+      if (entries.length === 0) return;
+      setClipboard(entries);
+      const msg =
+        entries.length === 1 ? `Copied '${entries[0].label}'` : `Copied ${entries.length} items`;
+      setStatus(msg);
+      toast(msg, "success");
     },
     [data, toast],
   );
 
+  const doCopy = useCallback((path: KeyPath) => doCopyPaths([path]), [doCopyPaths]);
+
   const doPaste = useCallback(
     (path: KeyPath) => {
-      if (!clipboard) return;
+      const entries = clipboard;
+      if (!entries || entries.length === 0) return;
       try {
         const t = typeName(getAt(data, path));
         const isContainer = t === "object" || t === "array";
@@ -417,16 +584,27 @@ function Shell() {
           toast("Select an object or array to paste into.", "error");
           return;
         }
-        // Containers receive the paste as a child; leaves get it as the next sibling.
-        const { root, newPath } = insertNode(
-          data,
-          path,
-          isContainer ? "inside" : "after",
-          clipboard.value,
-          clipboard.key,
-        );
+        // Containers receive every entry as a child; a leaf inserts the entries
+        // as consecutive siblings after it.
+        let root = data;
+        let newPath = path;
+        let anchor = path;
+        for (const entry of entries) {
+          const result = insertNode(
+            root,
+            isContainer ? path : anchor,
+            isContainer ? "inside" : "after",
+            entry.value,
+            entry.key,
+          );
+          root = result.root;
+          newPath = result.newPath;
+          anchor = result.newPath;
+        }
         setExpanded((prev) => new Set(prev).add(pathKey(newPath.slice(0, -1))));
-        applyData(root, newPath, `Pasted '${clipboard.label}'`);
+        const msg =
+          entries.length === 1 ? `Pasted '${entries[0].label}'` : `Pasted ${entries.length} items`;
+        applyData(root, newPath, msg);
       } catch (e) {
         toast(`Paste failed: ${e instanceof Error ? e.message : e}`, "error");
       }
@@ -457,27 +635,79 @@ function Shell() {
     [data, applyData, toast],
   );
 
-  const doDelete = useCallback(
-    async (path: KeyPath) => {
-      if (path.length === 0) {
+  const doDeletePaths = useCallback(
+    async (paths: KeyPath[]) => {
+      const targets = paths.filter((path) => {
+        try {
+          getAt(data, path);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (targets.length === 0) return;
+      if (targets.some((path) => path.length === 0)) {
         if (await confirm("Clear entire JSON (reset to empty object)?")) {
           setData({});
-          setSelected([]);
+          selectOnly([]);
           setDirty(true);
           setStatus("Cleared");
         }
         return;
       }
-      if (!(await confirm(`Delete '${displayName(path)}'?`))) return;
+      const label =
+        targets.length === 1 ? `'${displayName(targets[0])}'` : `${targets.length} selected items`;
+      if (!(await confirm(`Delete ${label}?`))) return;
       try {
-        const next = deleteAt(data, path);
-        applyData(next, path.slice(0, -1), `Deleted '${displayName(path)}'`);
+        const deleted = pruneNestedPaths(targets);
+        const next = deleteMany(data, deleted);
+        const msg =
+          targets.length === 1
+            ? `Deleted '${displayName(targets[0])}'`
+            : `Deleted ${targets.length} items`;
+        applyData(next, deleted[0].slice(0, -1), msg);
       } catch (e) {
         toast(`Error: ${e instanceof Error ? e.message : e}`, "error");
       }
     },
-    [data, applyData, confirm, toast],
+    [data, applyData, selectOnly, confirm, toast],
   );
+
+  const doDelete = useCallback((path: KeyPath) => doDeletePaths([path]), [doDeletePaths]);
+
+  /** Expand every selected container (context-menu bulk action). */
+  const expandSelected = useCallback(() => {
+    const containers = selectedPaths.filter((path) => {
+      try {
+        const value = getAt(data, path);
+        return value !== null && typeof value === "object";
+      } catch {
+        return false;
+      }
+    });
+    if (containers.length === 0) {
+      toast("No selected node has children.", "info");
+      return;
+    }
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (const path of containers) next.add(pathKey(path));
+      return next;
+    });
+    setStatus(`Expanded ${containers.length} node${containers.length === 1 ? "" : "s"}`);
+  }, [selectedPaths, data, toast]);
+
+  /** Collapse every selected container (context-menu bulk action). */
+  const collapseSelected = useCallback(() => {
+    if (selectedPaths.length === 0) return;
+    const keys = new Set(selectedPaths.map(pathKey));
+    setExpanded((prev) => {
+      const next = new Set<string>();
+      for (const key of prev) if (!keys.has(key)) next.add(key);
+      return next;
+    });
+    setStatus(`Collapsed ${selectedPaths.length} node${selectedPaths.length === 1 ? "" : "s"}`);
+  }, [selectedPaths]);
 
   const doDeleteChildren = useCallback(
     async (path: KeyPath) => {
@@ -698,6 +928,15 @@ function Shell() {
     };
   }, [menu]);
 
+  /** Right-click: keep a group selection intact unless the row is outside it. */
+  const openMenu = useCallback(
+    (req: TreeMenuRequest) => {
+      if (!selectionRef.current.keys.has(pathKey(req.path))) selectOnly(req.path);
+      setMenu(req);
+    },
+    [selectOnly],
+  );
+
   const menuValue: JsonValue | undefined = useMemo(() => {
     if (!menu) return undefined;
     try {
@@ -711,6 +950,22 @@ function Shell() {
     menu && menuType && (menuType === "object" || menuType === "array") && menu.path.length > 0
       ? String(menu.path[menu.path.length - 1])
       : null;
+
+  const menuMulti = selectedKeys.size > 1;
+  const menuContainerCount = selectedPaths.reduce((count, path) => {
+    try {
+      const value = getAt(data, path);
+      return count + (value !== null && typeof value === "object" ? 1 : 0);
+    } catch {
+      return count;
+    }
+  }, 0);
+  const pasteLabel =
+    clipboard === null
+      ? "Paste"
+      : clipboard.length === 1
+        ? `Paste '${clipboard[0].label}'`
+        : `Paste ${clipboard.length} items`;
 
   /* ---------------- render ---------------- */
 
@@ -760,10 +1015,21 @@ function Shell() {
           icon={<Tag size={14} />}
           label="Rename"
           onClick={() => selected && doRename(selected)}
-          disabled={!selected || (selected?.length ?? 0) === 0}
+          disabled={selectedPaths.length !== 1 || (selected?.length ?? 0) === 0}
         />
-        <ToolBtn icon={<CopyPlus size={14} />} label="Duplicate" onClick={() => selected && doDuplicate(selected)} disabled={!selected} />
-        <ToolBtn icon={<Trash2 size={14} />} label="Delete" danger onClick={() => selected && void doDelete(selected)} disabled={!selected} />
+        <ToolBtn
+          icon={<CopyPlus size={14} />}
+          label={selectedPaths.length > 1 ? `Duplicate (${selectedPaths.length})` : "Duplicate"}
+          onClick={() => doDuplicatePaths(selectedPaths)}
+          disabled={selectedPaths.length === 0}
+        />
+        <ToolBtn
+          icon={<Trash2 size={14} />}
+          label={selectedPaths.length > 1 ? `Delete (${selectedPaths.length})` : "Delete"}
+          danger
+          onClick={() => void doDeletePaths(selectedPaths)}
+          disabled={selectedPaths.length === 0}
+        />
         <span className="mx-1 h-5 w-px bg-[#232b47]" />
         <ToolBtn icon={<ChevronsUpDown size={14} />} label="Expand All" onClick={expandAll} />
         <ToolBtn icon={<ChevronsDownUp size={14} />} label="Collapse All" onClick={collapseAll} />
@@ -794,9 +1060,13 @@ function Shell() {
                 Mind map
               </button>
             </div>
-            {leftView === "mind" && (
+            {leftView === "mind" ? (
               <span className="truncate text-[10.5px] text-[#6b7691]">
                 drag to pan · ctrl+scroll to zoom
+              </span>
+            ) : (
+              <span className="truncate text-[10.5px] text-[#6b7691]">
+                ctrl+click toggles · shift+click selects a range · ctrl+A selects all
               </span>
             )}
           </div>
@@ -813,11 +1083,13 @@ function Shell() {
                 data={data}
                 expanded={expanded}
                 selected={selected}
+                selectedKeys={selectedKeys}
                 onToggle={toggle}
                 onSelect={selectPath}
+                onSelectAll={selectAll}
                 onEdit={openEdit}
                 onRename={doRename}
-                onMenu={setMenu}
+                onMenu={openMenu}
                 onMove={doMove}
               />
             ) : (
@@ -825,12 +1097,13 @@ function Shell() {
                 data={data}
                 expanded={expanded}
                 selected={selected}
+                selectedKeys={selectedKeys}
                 layout={mindLayout}
                 onLayoutChange={setMindLayout}
                 onToggle={toggle}
                 onSelect={selectPath}
                 onEdit={openEdit}
-                onMenu={setMenu}
+                onMenu={openMenu}
               />
             )}
           </div>
@@ -866,7 +1139,9 @@ function Shell() {
               </button>
             </div>
             <span className="font-mono-app min-w-0 truncate text-[11px] text-[#8b93a7]" title={pathLabel(selected)}>
-              {pathLabel(selected)}
+              {selectedKeys.size > 1
+                ? `${selectedKeys.size} selected · ${pathLabel(selected)}`
+                : pathLabel(selected)}
             </span>
             {panelView === "json" && (
               <button
@@ -967,12 +1242,23 @@ function Shell() {
         <span>
           Selected:{" "}
           <span className="text-[#c7ccd9]">
-            {selected === null || selected.length === 0 ? "root" : displayName(selected)}
+            {selectedKeys.size > 1
+              ? `${selectedKeys.size} items`
+              : selected === null
+                ? "none"
+                : selected.length === 0
+                  ? "root"
+                  : displayName(selected)}
           </span>
         </span>
         <span>
           Type: <span className="text-[#c7ccd9]">{selectedType}</span>
         </span>
+        {selectedKeys.size > 1 && (
+          <span className="ml-auto truncate text-[#6b7691]">
+            ctrl+click toggles · shift+click selects a range
+          </span>
+        )}
       </div>
 
       {menu && (
@@ -980,47 +1266,104 @@ function Shell() {
           className="animate-pop-in fixed z-[60] w-56 overflow-hidden rounded-lg border border-[#2a3350] bg-[#1a2138] py-1 shadow-2xl shadow-black/60"
           style={{
             left: Math.min(menu.x, window.innerWidth - 230),
-            top: Math.min(menu.y, window.innerHeight - 380),
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 470)),
           }}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          {menuTargetLabel && (
-            <MenuItem
-              label={`Add ${menuTargetLabel}`}
-              onClick={() => {
-                setMenu(null);
-                doMultiAdd(menu.path);
-              }}
-            />
+          {menuMulti ? (
+            <>
+              <div className="px-3 pb-1 pt-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#6b7691]">
+                {selectedKeys.size} items selected
+              </div>
+              <MenuItem
+                label="Copy Selected"
+                onClick={() => {
+                  setMenu(null);
+                  doCopyPaths(selectedPaths);
+                }}
+              />
+              <MenuItem
+                label="Duplicate Selected"
+                onClick={() => {
+                  setMenu(null);
+                  doDuplicatePaths(selectedPaths);
+                }}
+              />
+              <MenuItem
+                label="Delete Selected"
+                danger
+                onClick={() => {
+                  setMenu(null);
+                  void doDeletePaths(selectedPaths);
+                }}
+              />
+              <div className="my-1 h-px bg-[#2a3350]" />
+              <MenuItem
+                label="Expand Selected"
+                disabled={menuContainerCount === 0}
+                onClick={() => {
+                  setMenu(null);
+                  expandSelected();
+                }}
+              />
+              <MenuItem
+                label="Collapse Selected"
+                disabled={menuContainerCount === 0}
+                onClick={() => {
+                  setMenu(null);
+                  collapseSelected();
+                }}
+              />
+            </>
+          ) : (
+            <>
+              {menuTargetLabel && (
+                <MenuItem
+                  label={`Add ${menuTargetLabel}`}
+                  onClick={() => {
+                    setMenu(null);
+                    doMultiAdd(menu.path);
+                  }}
+                />
+              )}
+              <MenuItem
+                label="Add Child"
+                onClick={() => {
+                  setMenu(null);
+                  doAddChild(menu.path);
+                }}
+              />
+              <MenuItem label={menuEditLabel} onClick={() => { setMenu(null); openEdit(menu.path); }} />
+              <MenuItem
+                label="Rename"
+                disabled={menu.path.length === 0}
+                onClick={() => { setMenu(null); doRename(menu.path); }}
+              />
+              <MenuItem
+                label="Duplicate"
+                disabled={menu.path.length === 0}
+                onClick={() => { setMenu(null); doDuplicate(menu.path); }}
+              />
+              <MenuItem label="Copy" onClick={() => { setMenu(null); doCopy(menu.path); }} />
+              {clipboard && (
+                <MenuItem
+                  label={pasteLabel}
+                  disabled={menu.path.length === 0 && menuType !== "object" && menuType !== "array"}
+                  onClick={() => { setMenu(null); doPaste(menu.path); }}
+                />
+              )}
+              <MenuItem label="Delete Children" danger onClick={() => { setMenu(null); void doDeleteChildren(menu.path); }} />
+              <MenuItem label="Delete" danger onClick={() => { setMenu(null); void doDelete(menu.path); }} />
+            </>
           )}
+          <div className="my-1 h-px bg-[#2a3350]" />
           <MenuItem
-            label="Add Child"
+            label="Select All (Ctrl+A)"
             onClick={() => {
               setMenu(null);
-              doAddChild(menu.path);
+              selectAll();
             }}
           />
-          <MenuItem label={menuEditLabel} onClick={() => { setMenu(null); openEdit(menu.path); }} />
-          <MenuItem
-            label="Rename"
-            disabled={menu.path.length === 0}
-            onClick={() => { setMenu(null); doRename(menu.path); }}
-          />
-          <MenuItem
-            label="Duplicate"
-            disabled={menu.path.length === 0}
-            onClick={() => { setMenu(null); doDuplicate(menu.path); }}
-          />
-          <MenuItem label="Copy" onClick={() => { setMenu(null); doCopy(menu.path); }} />
-          {clipboard && (
-            <MenuItem
-              label={`Paste ${clipboard.label}`}
-              disabled={menu.path.length === 0 && menuType !== "object" && menuType !== "array"}
-              onClick={() => { setMenu(null); doPaste(menu.path); }}
-            />
-          )}
-          <MenuItem label="Delete Children" danger onClick={() => { setMenu(null); void doDeleteChildren(menu.path); }} />
-          <MenuItem label="Delete" danger onClick={() => { setMenu(null); void doDelete(menu.path); }} />
         </div>
       )}
 

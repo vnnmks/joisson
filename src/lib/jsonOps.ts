@@ -1,6 +1,6 @@
 /* Path-based mutation helpers for the JSON document model. */
 
-import { deepClone, type JsonValue, type KeyPath } from "./jsonModel";
+import { deepClone, pathKey, type JsonValue, type KeyPath } from "./jsonModel";
 
 /** Read the value at a path; throws on a missing segment. */
 export function getAt(root: JsonValue, path: KeyPath): JsonValue {
@@ -248,4 +248,135 @@ export function collectContainerPaths(root: JsonValue): string[] {
   };
   walk(root, []);
   return out;
+}
+
+/**
+ * Visible node paths in display order: the root followed by the children of
+ * every expanded container. This is the row order the tree renders, used for
+ * shift-click ranges and keyboard navigation.
+ */
+export function visiblePaths(root: JsonValue, expanded: Set<string>): KeyPath[] {
+  const out: KeyPath[] = [];
+  const walk = (value: JsonValue, path: KeyPath) => {
+    out.push(path);
+    if (!expanded.has(pathKey(path))) return;
+    if (Array.isArray(value)) {
+      value.forEach((v, i) => walk(v, [...path, i]));
+    } else if (value !== null && typeof value === "object") {
+      Object.entries(value).forEach(([k, v]) => walk(v, [...path, k]));
+    }
+  };
+  walk(root, []);
+  return out;
+}
+
+/**
+ * Drop duplicate entries and any path that is a descendant of another path in
+ * the list. Bulk actions can then work on the shallowest nodes only.
+ */
+export function pruneNestedPaths(paths: KeyPath[]): KeyPath[] {
+  const keys = new Set(paths.map(pathKey));
+  const seen = new Set<string>();
+  const out: KeyPath[] = [];
+  for (const path of paths) {
+    const key = pathKey(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let nested = false;
+    for (let len = 0; len < path.length; len++) {
+      if (keys.has(pathKey(path.slice(0, len)))) {
+        nested = true;
+        break;
+      }
+    }
+    if (!nested) out.push(path);
+  }
+  return out;
+}
+
+/** Document order of two unrelated paths (numbers numerically, keys by name). */
+function comparePathOrder(a: KeyPath, b: KeyPath): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (typeof x === "number" && typeof y === "number") return x - y;
+    return String(x).localeCompare(String(y));
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Immutable bulk delete. Removing nodes in a single tree walk keeps array
+ * indices consistent, so the paths are interpreted against the original tree.
+ */
+export function deleteMany(root: JsonValue, paths: KeyPath[]): JsonValue {
+  const drop = new Set(pruneNestedPaths(paths).map(pathKey));
+  drop.delete(pathKey([]));
+  if (drop.size === 0) return root;
+  const walk = (value: JsonValue, path: KeyPath): JsonValue => {
+    if (Array.isArray(value)) {
+      const out: JsonValue[] = [];
+      value.forEach((child, i) => {
+        const p = [...path, i];
+        if (!drop.has(pathKey(p))) out.push(walk(child, p));
+      });
+      return out;
+    }
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, JsonValue> = {};
+      for (const [k, child] of Object.entries(value)) {
+        const p = [...path, k];
+        if (!drop.has(pathKey(p))) out[k] = walk(child, p);
+      }
+      return out;
+    }
+    return value;
+  };
+  return walk(root, []);
+}
+
+/**
+ * Shift a single array index inside `path` when an item was inserted at or
+ * before it in the same parent array.
+ */
+function shiftArrayIndex(path: KeyPath, parentArray: KeyPath, insertedAt: number): KeyPath {
+  if (path.length <= parentArray.length) return path;
+  if (!isPathPrefix(parentArray, path)) return path;
+  const seg = path[parentArray.length];
+  if (typeof seg !== "number" || seg < insertedAt) return path;
+  const next = [...path];
+  next[parentArray.length] = seg + 1;
+  return next;
+}
+
+/**
+ * Duplicate every selected node under its own parent. Processing in reverse
+ * document order keeps array indices stable while copies are inserted.
+ */
+export function duplicateMany(
+  root: JsonValue,
+  paths: KeyPath[],
+): { root: JsonValue; newPaths: KeyPath[] } {
+  const ordered = pruneNestedPaths(paths)
+    .filter((p) => p.length > 0)
+    .sort((a, b) => comparePathOrder(b, a));
+  let next = root;
+  const newPaths: KeyPath[] = [];
+  for (const path of ordered) {
+    const result = duplicateAt(next, path);
+    next = result.root;
+    // A later duplicate in the same array is inserted before copies made
+    // earlier, so those copies move one slot up.
+    const insertedAt = result.newPath[result.newPath.length - 1];
+    if (typeof insertedAt === "number") {
+      const parentArray = result.newPath.slice(0, -1);
+      for (let i = 0; i < newPaths.length; i++) {
+        newPaths[i] = shiftArrayIndex(newPaths[i], parentArray, insertedAt);
+      }
+    }
+    newPaths.push(result.newPath);
+  }
+  return { root: next, newPaths: newPaths.reverse() };
 }
